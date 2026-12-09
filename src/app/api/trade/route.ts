@@ -1,6 +1,7 @@
 export const dynamic = "force-dynamic";
 
 import { NextRequest, NextResponse } from "next/server";
+import { unstable_cache } from "next/cache";
 import { createClient } from "@supabase/supabase-js";
 import { TRADE_API_URLS } from "@/constants/apiEndpoints";
 import {
@@ -114,9 +115,55 @@ const DEFAULT_PAGE_NO = "1";
 const DEFAULT_NUM_OF_ROWS = "999";
 const COUNTRY_PRODUCT_TABLE =
   process.env.KOSA_STEEL_COUNTRY_TABLE?.trim() || "kosa_steel_country_data";
-const COUNTRY_PRODUCT_SUPABASE_END_YYMM = "202606";
-const COUNTRY_PRODUCT_SUPABASE_END_LABEL = `${COUNTRY_PRODUCT_SUPABASE_END_YYMM.slice(0, 4)}-${COUNTRY_PRODUCT_SUPABASE_END_YYMM.slice(4, 6)}`;
-const COUNTRY_PRODUCT_API_START_YYMM = yymmAddMonths(COUNTRY_PRODUCT_SUPABASE_END_YYMM, 1);
+/** Supabase 최신월 조회가 실패했을 때만 쓰는 값 */
+const COUNTRY_PRODUCT_SUPABASE_END_FALLBACK_YYMM = "202606";
+/** 엑셀을 새로 올린 뒤 반영되기까지 최대 이 시간(초) */
+const COUNTRY_PRODUCT_END_CACHE_SECONDS = 600;
+
+/**
+ * 국가별 테이블에 적재된 마지막 월(YYYYMM)을 수출/수입별로 조회.
+ * 이 월까지는 Supabase, 다음 월부터는 관세청 API로 채운다.
+ * 조회가 37만 행 스캔이라 느려서 Next 데이터 캐시에 10분 보관한다. 실패하면 throw 해 캐시에 남기지 않는다.
+ */
+const getCachedCountryProductSupabaseEndYymm = unstable_cache(
+  async (tradeDirection: TradeXmlDirection): Promise<string> => {
+    const supabase = getSupabaseServerClient();
+    if (!supabase) throw new Error("Supabase 환경변수 없음");
+    const { data, error } = await supabase
+      .from(COUNTRY_PRODUCT_TABLE)
+      .select("year_month")
+      .eq("flow_type", tradeDirection)
+      .order("year_month", { ascending: false })
+      .limit(1);
+    if (error) throw new Error(error.message);
+    const yymm = String(data?.[0]?.year_month ?? "")
+      .replace(/\D/g, "")
+      .slice(0, 6);
+    if (!/^\d{6}$/.test(yymm)) throw new Error(`year_month 형식 오류: ${data?.[0]?.year_month}`);
+    return yymm;
+  },
+  ["country-product-supabase-end-yymm", COUNTRY_PRODUCT_TABLE],
+  { revalidate: COUNTRY_PRODUCT_END_CACHE_SECONDS },
+);
+
+async function getCountryProductSupabaseEndYymm(
+  tradeDirection: TradeXmlDirection,
+): Promise<string> {
+  try {
+    return await getCachedCountryProductSupabaseEndYymm(tradeDirection);
+  } catch (e) {
+    console.log(
+      "국가별 Supabase 최신월 조회 실패, 기본값 사용:",
+      COUNTRY_PRODUCT_SUPABASE_END_FALLBACK_YYMM,
+      e instanceof Error ? e.message : e,
+    );
+    return COUNTRY_PRODUCT_SUPABASE_END_FALLBACK_YYMM;
+  }
+}
+
+function yymmToLabel(yymm: string): string {
+  return `${yymm.slice(0, 4)}-${yymm.slice(4, 6)}`;
+}
 
 /** 관세청 GW가 한 번에 긴 기간을 잘라 주는 경우가 있어, 최대 이 개월 단위로 나눠 호출 후 합산 */
 const API_YXMM_CHUNK_MONTHS = 12;
@@ -471,7 +518,7 @@ async function fetchCountryProductRowsFromSupabase(
     rows,
     notice:
       rows.length > 0
-        ? `${productKey} ${COUNTRY_PRODUCT_SUPABASE_END_LABEL}까지는 Supabase(${COUNTRY_PRODUCT_TABLE})에서 조회했습니다. country_name=${countryNames.join("/")}, item_name=${itemAliases.join("/")}`
+        ? `${productKey} ${yymmToLabel(endYymm)}까지는 Supabase(${COUNTRY_PRODUCT_TABLE})에서 조회했습니다. country_name=${countryNames.join("/")}, item_name=${itemAliases.join("/")}`
         : undefined,
   };
 }
@@ -544,14 +591,12 @@ async function handleNitemtrade(
           CUSTOMS_COUNTRY_OPTIONS.find((o) => o.id === countryId)?.name ?? countryId,
         );
   const countryNameAliases = getCountryTableNameAliases(countryName);
-  const shouldUseCountrySupabase =
-    common.normalizedStart <= COUNTRY_PRODUCT_SUPABASE_END_YYMM;
+  const supabaseEndYymm = await getCountryProductSupabaseEndYymm(tradeDirection);
+  const shouldUseCountrySupabase = common.normalizedStart <= supabaseEndYymm;
   if (shouldUseCountrySupabase) {
 
     const supabaseEnd =
-      common.normalizedEnd < COUNTRY_PRODUCT_SUPABASE_END_YYMM
-        ? common.normalizedEnd
-        : COUNTRY_PRODUCT_SUPABASE_END_YYMM;
+      common.normalizedEnd < supabaseEndYymm ? common.normalizedEnd : supabaseEndYymm;
 
     let supabaseRows: TradeRow[] = [];
     const notices: string[] = [];
@@ -576,9 +621,9 @@ async function handleNitemtrade(
     }
 
     const apiStart =
-      common.normalizedStart > COUNTRY_PRODUCT_SUPABASE_END_YYMM
+      common.normalizedStart > supabaseEndYymm
         ? common.normalizedStart
-        : COUNTRY_PRODUCT_API_START_YYMM;
+        : yymmAddMonths(supabaseEndYymm, 1);
 
     let apiRows: TradeRow[] = [];
     if (common.normalizedEnd >= apiStart) {
@@ -605,7 +650,7 @@ async function handleNitemtrade(
             ok: false,
             rows: [],
             apiType: "nitemtrade",
-            error: `${productKey} 2026년 이후 API 요청 ${allPart.settled.length}건 중 ${failedAttempts.length}건이 끝까지 실패했습니다. 잠시 후 다시 시도해 주세요.${sampleFailures ? ` 예시: ${sampleFailures}` : ""}`,
+            error: `${productKey} ${yymmToLabel(apiStart)} 이후 API 요청 ${allPart.settled.length}건 중 ${failedAttempts.length}건이 끝까지 실패했습니다. 잠시 후 다시 시도해 주세요.${sampleFailures ? ` 예시: ${sampleFailures}` : ""}`,
           };
         }
         apiRows = allPart.rows;
@@ -628,13 +673,13 @@ async function handleNitemtrade(
             ok: false,
             rows: [],
             apiType: "nitemtrade",
-            error: `${productKey} 2026년 이후 API 요청 ${apiPart.settled.length}건 중 ${failedAttempts.length}건이 끝까지 실패했습니다. 잠시 후 다시 시도해 주세요.${sampleFailures ? ` 예시: ${sampleFailures}` : ""}`,
+            error: `${productKey} ${yymmToLabel(apiStart)} 이후 API 요청 ${apiPart.settled.length}건 중 ${failedAttempts.length}건이 끝까지 실패했습니다. 잠시 후 다시 시도해 주세요.${sampleFailures ? ` 예시: ${sampleFailures}` : ""}`,
           };
         }
         apiRows = apiPart.rows;
       }
       if (apiWindows.length > 0) {
-        notices.push(`${productKey} 2026년 이후는 관세청 API에서 조회했습니다.`);
+        notices.push(`${productKey} ${yymmToLabel(apiStart)} 이후는 관세청 API에서 조회했습니다.`);
       }
     }
 
